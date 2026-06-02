@@ -1,0 +1,485 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Hop‑scotch Metronome Planner — with repeat tracker</title>
+<style>
+  body{font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial;padding:16px;color:#111;background:#fff}
+  .wrap{max-width:900px;margin:0 auto}
+  h1{font-size:18px;margin:0 0 8px}
+  label{display:block;margin-top:10px;font-weight:600}
+  input[type=number]{width:100%;padding:8px;margin-top:6px;box-sizing:border-box;font-size:15px}
+  .row{display:flex;gap:10px}
+  .col{flex:1}
+  button{padding:10px 12px;margin-top:12px;font-size:15px;border-radius:6px;border:1px solid #bbb;background:#fff}
+  button.primary{background:#0b66c3;color:#fff;border:0}
+  .card{background:#fafafa;padding:12px;border-radius:8px;margin-top:12px}
+  ol{padding-left:18px;margin:8px 0; max-height:60vh; overflow:auto;}
+  li{margin:6px 0;line-height:1.35;padding:4px 6px;border-radius:6px}
+  .bpm{font-weight:700;color:#0b66c3}
+  #error{color:#900;margin-top:8px}
+  .small{color:#666;font-size:13px;margin-top:6px}
+  .metronomeBox{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+  .active{background:#e8f3ff}
+  .stepBadge{background:#0b66c3;color:#fff;padding:6px 8px;border-radius:6px;font-weight:700}
+  .repBox{margin-left:12px; display:flex; flex-direction:column; gap:6px; min-width:180px}
+  .repControls{display:flex; gap:8px; align-items:center}
+  input[type=checkbox]{margin-right:6px}
+  @media(min-width:720px){body{max-width:720px;margin:0 auto}}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Hop‑scotch Metronome Planner — Repeat Tracker</h1>
+    <div class="small">Low Click for climb (e.g., 4 BPM/click) and High Click for 1a..9a (e.g., 8 BPM/click).</div>
+
+    <label>Target tempo (BPM)</label>
+    <input id="target" type="number" min="1" value="160" />
+
+    <label>Start tempo (BPM) — leave blank to auto = target ÷ 2</label>
+    <input id="start" type="number" min="1" placeholder="Auto = target ÷ 2" />
+
+    <div class="row">
+      <div class="col">
+        <label>Low-range BPM per click (climb)</label>
+        <input id="lowClick" type="number" step="0.1" value="4" />
+      </div>
+      <div class="col">
+        <label>High-range BPM per click (1a..9a)</label>
+        <input id="highClick" type="number" step="0.1" value="8" />
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="col">
+        <label>Repeats per slow step</label>
+        <input id="repeatCount" type="number" min="1" value="5" />
+      </div>
+      <div class="col">
+        <label>Faster clicks for single attempts</label>
+        <input id="fasterClicks" type="number" min="0" value="3" />
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="col">
+        <label>Slower clicks for repeated set</label>
+        <input id="slowerClicks" type="number" min="0" value="2" />
+      </div>
+      <div class="col">
+        <label>Max climb cycles (safety)</label>
+        <input id="maxSteps" type="number" min="1" value="200" />
+      </div>
+    </div>
+
+    <div style="margin-top:10px;">
+      <label><input id="includeA" type="checkbox" checked /> Include full 1a..9a stabilization (book style)</label>
+    </div>
+
+    <div>
+      <button id="gen" class="primary">Generate</button>
+      <button id="copy">Copy</button>
+      <button id="csv">Download CSV</button>
+      <button id="clear">Clear</button>
+    </div>
+
+    <div id="error" role="alert" aria-live="polite"></div>
+
+    <div id="result" class="card" style="display:none">
+      <div id="meta" class="small"></div>
+
+      <div class="metronomeBox">
+        <div>Step: <span id="currentStepDisplay" class="stepBadge">—</span></div>
+        <div>BPM: <strong id="currentBpm">—</strong></div>
+
+        <div style="margin-left:auto; display:flex; gap:8px; align-items:center;">
+          <button id="prevStep">Prev</button>
+          <button id="nextStep">Next</button>
+          <button id="playStop" class="primary">Play</button>
+          <button id="wakeBtn">Enable Wake Lock</button>
+        </div>
+      </div>
+
+      <!-- Repeat tracker area -->
+      <div class="repBox card" style="margin-top:10px;">
+        <div><strong id="stepAction">—</strong></div>
+        <div>Remaining: <span id="repsRemaining">—</span></div>
+        <div class="repControls">
+          <button id="markRep">Mark rep</button>
+          <button id="resetReps">Reset reps</button>
+          <label style="margin-left:auto;"><input id="autoAdvance" type="checkbox" checked /> Auto-advance when done</label>
+        </div>
+        <div class="small">Tap "Mark rep" each time you play the step. When remaining reaches 0 it will auto-advance (if enabled).</div>
+      </div>
+
+      <ol id="list"></ol>
+    </div>
+  </div>
+
+<script>
+(function(){
+  // ---------- helpers ----------
+  function round(n){ return Math.round(n*100)/100; }
+
+  // ---------- schedule builders (same logic, but each item now has count property) ----------
+  function buildClimb({start, target, lowClick, repeatCount, fasterClicks, slowerClicks, maxSteps}) {
+    const schedule = [];
+    let currentSlow = start;
+    let cycles = 0;
+
+    while(true){
+      cycles++;
+      if(cycles > maxSteps){
+        schedule.push({type:'note', text:'*** Safety stop: reached max cycles during climb. Increase Max climb cycles if needed. ***', count:0});
+        break;
+      }
+
+      schedule.push({type:'repeat', text:`Play ${repeatCount} times`, bpm: round(currentSlow), count: repeatCount});
+      const single = round(currentSlow + fasterClicks * lowClick);
+      schedule.push({type:'single', text:`Play once at ${fasterClicks} clicks faster`, bpm: single, count: 1});
+
+      if(single >= target - 1e-9){
+        if(Math.abs(single - target) > 1e-9) {
+          schedule.push({type:'single-target', text:'Play once at target tempo', bpm: round(target), count: 1});
+        } else {
+          schedule.push({type:'note', text:`Reached target tempo (${round(target)} BPM).`, count: 0});
+        }
+        break;
+      }
+
+      const nextSlow = round(single - slowerClicks * lowClick);
+      if(nextSlow <= currentSlow + 1e-9){
+        schedule.push({type:'note', text:`*** Tempo stopped increasing (next slow would be ${nextSlow} BPM). Adjust lowClick or clicks settings. ***`, count:0});
+        break;
+      }
+      currentSlow = nextSlow;
+    }
+
+    return schedule;
+  }
+
+  function buildAseries({target, highClick, repeatCount}) {
+    const out = [];
+    const threeSlower = round(Math.max(1, target - 3 * highClick));
+
+    out.push({type:'a', label:'1a', text:'Play once at target', bpm: round(target), count:1});
+    out.push({type:'a', label:'2a', text:'Play once 3 clicks slower', bpm: threeSlower, count:1});
+    out.push({type:'a', label:'3a', text:`Play ${repeatCount} times at one click faster`, bpm: round(threeSlower + 1 * highClick), count: repeatCount});
+    out.push({type:'a', label:'4a', text:'Play once at target', bpm: round(target), count:1});
+    out.push({type:'a', label:'5a', text:'Play once 3 clicks slower', bpm: threeSlower, count:1});
+    out.push({type:'a', label:'6a', text:`Play ${repeatCount} times at two clicks faster`, bpm: round(threeSlower + 2 * highClick), count: repeatCount});
+    out.push({type:'a', label:'7a', text:'Play once at target', bpm: round(target), count:1});
+    out.push({type:'a', label:'8a', text:'Play once 3 clicks slower', bpm: threeSlower, count:1});
+    out.push({type:'a', label:'9a', text:`Play ${repeatCount} times at target`, bpm: round(target), count: repeatCount});
+
+    return out;
+  }
+
+  // ---------- render / exports ----------
+  function render(metaText, schedule){
+    document.getElementById('meta').textContent = metaText;
+    const list = document.getElementById('list');
+    list.innerHTML = '';
+    schedule.forEach((item, idx) => {
+      const li = document.createElement('li');
+      li.dataset.index = idx;
+      // include count in the displayed text too
+      const countText = (item.count && item.count > 1) ? ` (${item.count}×)` : '';
+      if(item.type === 'repeat' || item.type === 'single' || item.type === 'single-target'){
+        li.innerHTML = (idx+1) + '. ' + item.text + countText + (item.bpm !== undefined ? ' — <span class="bpm">' + item.bpm + ' BPM</span>' : '');
+      } else if(item.type === 'a'){
+        li.innerHTML = '<strong>' + item.label + '.</strong> ' + item.text + countText + ' — <span class="bpm">' + item.bpm + ' BPM</span>';
+      } else {
+        li.textContent = item.text + (item.bpm !== undefined ? ' — ' + item.bpm + ' BPM' : '');
+      }
+      list.appendChild(li);
+    });
+    document.getElementById('result').style.display = 'block';
+  }
+
+  function scheduleToText(metaText, schedule){
+    let s = metaText + '\n\n';
+    schedule.forEach((item, idx) => {
+      if(item.type === 'repeat' || item.type === 'single' || item.type === 'single-target'){
+        s += (idx+1) + '. ' + item.text + (item.count > 1 ? ' ('+item.count+'x)' : '') + (item.bpm !== undefined ? ' — ' + item.bpm + ' BPM' : '') + '\n';
+      } else if(item.type === 'a'){
+        s += item.label + '. ' + item.text + (item.count > 1 ? ' ('+item.count+'x)' : '') + ' — ' + item.bpm + ' BPM\n';
+      } else {
+        s += item.text + (item.bpm !== undefined ? ' — ' + item.bpm + ' BPM' : '') + '\n';
+      }
+    });
+    return s;
+  }
+
+  function scheduleToCSV(schedule){
+    const rows = [['Step','Label','Type','Count','BPM','Note']];
+    schedule.forEach((item, idx)=>{
+      if(item.type === 'repeat' || item.type === 'single' || item.type === 'single-target'){
+        rows.push([idx+1, '', item.type, item.count, item.bpm || '', item.text]);
+      } else if(item.type === 'a'){
+        rows.push(['', item.label, 'a', item.count, item.bpm, item.text]);
+      } else {
+        rows.push(['', '', item.type, item.count, item.bpm !== undefined ? item.bpm : '', item.text]);
+      }
+    });
+    return rows.map(r=>r.map(c=>'"'+String(c).replace(/"/g,'""')+'"').join(',')).join('\n');
+  }
+
+  // ---------- UI state and metronome ----------
+  let SCHEDULE = [];
+  let currentIndex = -1;
+  let currentRemaining = 0;
+  let audioCtx = null;
+  let metroInterval = null;
+  let wakeLock = null;
+
+  function updateCurrentDisplay(){
+    const badge = document.getElementById('currentStepDisplay');
+    const bpmEl = document.getElementById('currentBpm');
+    const stepAction = document.getElementById('stepAction');
+    const repsRemaining = document.getElementById('repsRemaining');
+
+    // clear highlight
+    const listEls = document.querySelectorAll('#list li');
+    listEls.forEach(li => li.classList.remove('active'));
+
+    if(currentIndex >= 0 && currentIndex < SCHEDULE.length){
+      const cur = SCHEDULE[currentIndex];
+      badge.textContent = currentIndex+1;
+      bpmEl.textContent = cur.bpm !== undefined ? cur.bpm + ' BPM' : '—';
+      stepAction.textContent = (cur.count && cur.count > 1) ? cur.text : cur.text; // same text, count shown separately
+      // remaining: show count (if >0) or 0
+      repsRemaining.textContent = (cur.count && cur.count > 0) ? currentRemaining + ' / ' + cur.count : '—';
+
+      const li = document.querySelector('#list li[data-index="'+currentIndex+'"]');
+      if(li) li.classList.add('active');
+    } else {
+      badge.textContent = '—';
+      bpmEl.textContent = '—';
+      stepAction.textContent = '—';
+      repsRemaining.textContent = '—';
+    }
+  }
+
+  function setCurrentIndex(i){
+    if(SCHEDULE.length === 0){ currentIndex = -1; currentRemaining = 0; updateCurrentDisplay(); return; }
+    if(i < 0) i = 0;
+    if(i >= SCHEDULE.length) i = SCHEDULE.length - 1;
+    currentIndex = i;
+    const cur = SCHEDULE[currentIndex];
+    currentRemaining = (cur.count && cur.count > 0) ? cur.count : 0;
+    updateCurrentDisplay();
+    // update metronome tempo if running
+    if(metroInterval !== null){
+      stopMetronome();
+      startMetronome();
+    }
+  }
+
+  document.getElementById('prevStep').addEventListener('click', function(){
+    if(SCHEDULE.length === 0) return;
+    setCurrentIndex(Math.max(0, currentIndex-1));
+  });
+  document.getElementById('nextStep').addEventListener('click', function(){
+    if(SCHEDULE.length === 0) return;
+    setCurrentIndex(Math.min(SCHEDULE.length-1, currentIndex+1));
+  });
+
+  // List click to jump to step
+  document.getElementById('list').addEventListener('click', function(e){
+    const li = e.target.closest('li');
+    if(!li) return;
+    const idx = parseInt(li.dataset.index, 10);
+    if(!isNaN(idx)){
+      setCurrentIndex(idx);
+    }
+  });
+
+  // mark a repetition done
+  document.getElementById('markRep').addEventListener('click', function(){
+    if(currentIndex < 0 || currentIndex >= SCHEDULE.length) return;
+    if(currentRemaining <= 0) return;
+    currentRemaining = Math.max(0, currentRemaining - 1);
+    updateCurrentDisplay();
+    // if finished and auto-advance is on -> move to next
+    if(currentRemaining === 0 && document.getElementById('autoAdvance').checked){
+      // small delay to show 0 then advance
+      setTimeout(()=> {
+        if(currentIndex < SCHEDULE.length - 1){
+          setCurrentIndex(currentIndex + 1);
+        }
+      }, 200);
+    }
+  });
+
+  document.getElementById('resetReps').addEventListener('click', function(){
+    if(currentIndex < 0 || currentIndex >= SCHEDULE.length) return;
+    const cur = SCHEDULE[currentIndex];
+    currentRemaining = (cur.count && cur.count > 0) ? cur.count : 0;
+    updateCurrentDisplay();
+  });
+
+  // ---------- metronome ----------
+  function makeAudioContext(){
+    if(!audioCtx){
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    return audioCtx;
+  }
+
+  function clickSound(){
+    const ctx = makeAudioContext();
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = 'square';
+    o.frequency.value = 1000;
+    g.gain.value = 0;
+    o.connect(g);
+    g.connect(ctx.destination);
+    const now = ctx.currentTime;
+    o.start(now);
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.exponentialRampToValueAtTime(0.5, now + 0.001);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.08);
+    o.stop(now + 0.09);
+  }
+
+  function startMetronome(){
+    if(!SCHEDULE || SCHEDULE.length === 0 || currentIndex < 0) return;
+    const cur = SCHEDULE[currentIndex];
+    if(!cur.bpm || cur.bpm <= 0) return;
+    makeAudioContext();
+    if(audioCtx.state === 'suspended'){
+      audioCtx.resume().catch(()=>{});
+    }
+    const intervalMs = 60000 / cur.bpm;
+    clickSound();
+    metroInterval = setInterval(clickSound, Math.max(1, Math.round(intervalMs)));
+    requestWakeLock();
+    document.getElementById('playStop').textContent = 'Stop';
+  }
+
+  function stopMetronome(){
+    if(metroInterval !== null){
+      clearInterval(metroInterval);
+      metroInterval = null;
+    }
+    releaseWakeLock();
+    document.getElementById('playStop').textContent = 'Play';
+  }
+
+  document.getElementById('playStop').addEventListener('click', function(){
+    if(metroInterval === null){
+      startMetronome();
+    } else {
+      stopMetronome();
+    }
+  });
+
+  // Wake Lock API
+  async function requestWakeLock(){
+    if('wakeLock' in navigator){
+      try{
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', () => { wakeLock = null; document.getElementById('wakeBtn').textContent = 'Enable Wake Lock'; });
+        document.getElementById('wakeBtn').textContent = 'Wake Lock ON';
+      } catch(e){
+        console.warn('WakeLock request failed:', e);
+        document.getElementById('wakeBtn').textContent = 'Wake Lock (not available)';
+      }
+    } else {
+      document.getElementById('wakeBtn').textContent = 'Wake Lock not supported';
+    }
+  }
+  async function releaseWakeLock(){
+    if(wakeLock){
+      try{
+        await wakeLock.release();
+        wakeLock = null;
+        document.getElementById('wakeBtn').textContent = 'Enable Wake Lock';
+      } catch(e){ console.warn('WakeLock release failed', e); }
+    } else {
+      document.getElementById('wakeBtn').textContent = 'Enable Wake Lock';
+    }
+  }
+  document.getElementById('wakeBtn').addEventListener('click', function(){
+    if(wakeLock) { releaseWakeLock(); } else { requestWakeLock(); }
+  });
+  document.addEventListener('visibilitychange', async () => {
+    if(document.visibilityState === 'visible' && metroInterval !== null){
+      await requestWakeLock();
+    }
+  });
+  window.addEventListener('pagehide', () => { stopMetronome(); });
+
+  // ---------- generate / copy / csv / clear ----------
+  document.getElementById('gen').addEventListener('click', function(){
+    document.getElementById('error').textContent = '';
+    const target = parseFloat(document.getElementById('target').value);
+    if(!target || target <= 0){ document.getElementById('error').textContent = 'Enter a valid target BPM.'; return; }
+
+    const startInput = document.getElementById('start').value;
+    const start = startInput ? parseFloat(startInput) : round(target / 2);
+
+    const lowClick = parseFloat(document.getElementById('lowClick').value);
+    const highClick = parseFloat(document.getElementById('highClick').value);
+    if(!lowClick || lowClick <= 0){ document.getElementById('error').textContent = 'Enter a valid low-range BPM per click.'; return; }
+    if(!highClick || highClick <= 0){ document.getElementById('error').textContent = 'Enter a valid high-range BPM per click.'; return; }
+
+    const repeatCount = parseInt(document.getElementById('repeatCount').value,10) || 5;
+    const fasterClicks = parseInt(document.getElementById('fasterClicks').value,10) || 3;
+    const slowerClicks = parseInt(document.getElementById('slowerClicks').value,10) || 2;
+    const maxSteps = parseInt(document.getElementById('maxSteps').value,10) || 200;
+    const includeA = document.getElementById('includeA').checked;
+
+    const meta = 'Target: ' + target + ' BPM | Start: ' + start + ' BPM | LowClick: ' + lowClick + ' BPM/click | HighClick: ' + highClick + ' BPM/click';
+    const climb = buildClimb({start, target, lowClick, repeatCount, fasterClicks, slowerClicks, maxSteps});
+    const aseries = includeA ? buildAseries({target, highClick, repeatCount}) : [];
+    SCHEDULE = climb.concat(aseries);
+
+    render(meta, SCHEDULE);
+
+    if(SCHEDULE.length > 0){
+      setCurrentIndex(0);
+    } else {
+      setCurrentIndex(-1);
+    }
+
+    window._LAST_TEXT = scheduleToText(meta, SCHEDULE);
+    window._LAST_CSV = scheduleToCSV(SCHEDULE);
+  });
+
+  document.getElementById('copy').addEventListener('click', function(){
+    if(!window._LAST_TEXT){ alert('Generate a schedule first'); return; }
+    navigator.clipboard?.writeText(window._LAST_TEXT).then(()=> alert('Copied to clipboard'), ()=> alert('Copy failed — please select and copy manually'));
+  });
+
+  document.getElementById('csv').addEventListener('click', function(){
+    if(!window._LAST_CSV){ alert('Generate a schedule first'); return; }
+    const blob = new Blob([window._LAST_CSV], {type:'text/csv'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'metronome_schedule.csv';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  });
+
+  document.getElementById('clear').addEventListener('click', function(){
+    document.getElementById('result').style.display = 'none';
+    document.getElementById('list').innerHTML = '';
+    document.getElementById('error').textContent = '';
+    SCHEDULE = [];
+    setCurrentIndex(-1);
+    window._LAST_TEXT = null;
+    window._LAST_CSV = null;
+    stopMetronome();
+  });
+
+})();
+</script>
+</body>
+</html>
